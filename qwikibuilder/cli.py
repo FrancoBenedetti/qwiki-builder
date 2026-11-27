@@ -5,12 +5,14 @@ Command Line Interface for Qwiki Builder.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import mimetypes
 import os
 import shutil
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from .assets import AssetManager
 from .client import QwikiClient, QwikiClientError
@@ -24,6 +26,7 @@ from .config import (
 from .dedup import QwikiDeduplicator
 from .manifest import CategoryItem, DocumentItem, QwikiProjectManifest
 from .publisher import QwikiPublisher
+from .qr import render_decal_sheet_html, render_qr_svg
 from .sync import SyncManager
 from .validator import ProjectValidator
 
@@ -1064,6 +1067,91 @@ def cmd_forms(args: argparse.Namespace) -> int:
         return 1
 
 
+def _resolve_logo_src(logo_arg: Optional[str]) -> Optional[str]:
+    """Converts a local image path to a base64 data URI, or returns remote URLs as-is."""
+    if not logo_arg:
+        return None
+    p = Path(logo_arg)
+    if p.is_file():
+        mime, _ = mimetypes.guess_type(str(p))
+        mime = mime or "image/png"
+        encoded = base64.b64encode(p.read_bytes()).decode("ascii")
+        return f"data:{mime};base64,{encoded}"
+    return logo_arg
+
+
+def cmd_decals(args: argparse.Namespace) -> int:
+    """Generate a printable A4 QR decal sheet (decals.html) and optional individual SVGs."""
+    try:
+        manifest, client = _get_client_optional_manifest(args)
+        chapters = client.list_chapters(book_id=args.book_id)
+    except Exception as e:
+        print(f"❌ Failed to fetch remote chapters: {e}")
+        return 1
+
+    slug_filter = None
+    if args.slugs:
+        slug_filter = {s.strip() for s in args.slugs.split(",") if s.strip()}
+
+    decals: List[Dict[str, str]] = []
+    missing_keys: List[str] = []
+
+    for ch in chapters:
+        slug = ch.get("slug", "")
+        if slug_filter is not None and slug not in slug_filter:
+            continue
+        share_key = ch.get("shareKey") or ""
+        if not share_key:
+            missing_keys.append(slug or ch.get("title", "unknown"))
+            continue
+        url = f"{client.base_url.rstrip('/')}/?share={share_key}"
+        decals.append(
+            {
+                "slug": slug,
+                "title": ch.get("title") or slug,
+                "category": ch.get("bookTitle") or ch.get("bookId") or "",
+                "url": url,
+            }
+        )
+
+    if missing_keys:
+        print(
+            f"⚠️  Skipped {len(missing_keys)} chapter(s) without a shareKey: "
+            + ", ".join(missing_keys[:5])
+            + ("..." if len(missing_keys) > 5 else "")
+        )
+
+    if not decals:
+        print("❌ No shareable chapters with a shareKey found.")
+        return 1
+
+    site_title = args.title or (manifest.project_name if manifest else "Field Manual")
+    logo_src = _resolve_logo_src(args.logo)
+
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    html_out = render_decal_sheet_html(
+        decals=decals,
+        layout=args.layout,
+        site_title=site_title,
+        logo_src=logo_src,
+        ecl=args.ecl,
+    )
+    out_path.write_text(html_out, encoding="utf-8")
+    print(f"✅ Generated printable A4 decal sheet ({len(decals)} decal(s), {args.layout}): {out_path}")
+
+    if args.svg_dir:
+        svg_dir = Path(args.svg_dir)
+        svg_dir.mkdir(parents=True, exist_ok=True)
+        for item in decals:
+            safe_slug = (item["slug"] or "decal").replace("/", "_")
+            svg_path = svg_dir / f"{safe_slug}.svg"
+            svg_path.write_text(render_qr_svg(item["url"], size=240, ecl=args.ecl), encoding="utf-8")
+        print(f"✅ Wrote {len(decals)} individual SVG decal(s) to: {svg_dir}")
+
+    return 0
+
+
 # ==============================================================================
 # Argument Parsing Entry Point
 # ==============================================================================
@@ -1319,6 +1407,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_frm_clr.add_argument("target", help="Form slug, file path, or docId")
     _add_conn_args(p_frm_clr)
     p_frm_clr.set_defaults(func=cmd_forms)
+
+    # decals
+    p_dcl = subparsers.add_parser("decals", help="Generate printable A4 QR equipment decal sheets and SVGs")
+    p_dcl.add_argument("manifest", nargs="?", help="Path to qwiki-project.json or project directory")
+    p_dcl.add_argument("-p", "--profile", help="Target named profile")
+    p_dcl.add_argument("--url", help="Override remote Qwiki URL")
+    p_dcl.add_argument("--key", help="Override remote API key")
+    p_dcl.add_argument("--book-id", help="Filter chapters by category ID")
+    p_dcl.add_argument("--slugs", help="Comma-separated chapter slugs to include")
+    p_dcl.add_argument("--layout", choices=["2x4", "3x5"], default="2x4", help="A4 label grid preset (default: 2x4)")
+    p_dcl.add_argument("-o", "--output", default="decals.html", help="Output HTML file path (default: decals.html)")
+    p_dcl.add_argument("--svg-dir", help="Optional directory to write individual <slug>.svg files")
+    p_dcl.add_argument("--logo", help="Optional brand logo URL or local image file path")
+    p_dcl.add_argument("--title", help="Header label printed on each decal (defaults to project name)")
+    p_dcl.add_argument("--ecl", choices=["L", "M", "Q", "H"], default="H", help="QR error correction level (default: H)")
+    p_dcl.set_defaults(func=cmd_decals)
 
     return parser
 
